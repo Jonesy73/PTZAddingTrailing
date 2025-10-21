@@ -36,6 +36,19 @@ namespace NinjaTrader.NinjaScript.Strategies
 		// Track levels that have been crossed for retrace entry logic
 		private Dictionary<double, LevelCrossInfo> levelCrossTracker;
 
+		// Daily P&L tracking
+		private double dailyPnL;
+		private DateTime currentTradingDate;
+		private bool dailyLimitReached;
+
+		// Level cooldown tracking (5-minute minimum between trades at same level)
+		private Dictionary<double, DateTime> levelLastTradeTime;
+
+		// Complex trailing stop management
+		private double trailStopPrice;
+		private double highestProfitReached;
+		private double lowestProfitReached;
+
 		private class LevelCrossInfo
 		{
 			public bool CrossedAbove { get; set; }
@@ -100,6 +113,33 @@ namespace NinjaTrader.NinjaScript.Strategies
 				KeywordStrengthConfirmed					= "Strength Confirmed";
 				KeywordWeaknessConfirmed					= "Weakness Confirmed";
 				KeywordGL									= "GL";
+
+				// Time Filter (EST)
+				EnableTimeFilter							= true;
+				TradingStartHour							= 9;
+				TradingStartMinute							= 45;
+				TradingEndHour								= 15;
+				TradingEndMinute							= 45;
+
+				// Daily Limits
+				EnableDailyLossLimit						= true;
+				DailyLossLimit								= 500;
+				EnableDailyTargetLimit						= true;
+				DailyTargetLimit							= 500;
+
+				// Level Cooldown
+				EnableLevelCooldown							= true;
+				LevelCooldownMinutes						= 5;
+
+				// Complex Trailing Stop
+				EnableComplexTrailingStop					= true;
+				TrailingStopInitialTicks					= 15;
+				TrailingStopStep1Ticks						= 10;
+				TrailingStopStep1TriggerTicks				= 20;
+				TrailingStopStep2Ticks						= 8;
+				TrailingStopStep2TriggerTicks				= 40;
+				TrailingStopStep3Ticks						= 5;
+				TrailingStopStep3TriggerTicks				= 60;
 			}
 			else if (State == State.Configure)
 			{
@@ -114,6 +154,15 @@ namespace NinjaTrader.NinjaScript.Strategies
 				priceLevels = new Dictionary<double, string>();
 				lastLevelUpdate = DateTime.MinValue;
 				levelCrossTracker = new Dictionary<double, LevelCrossInfo>();
+
+				dailyPnL = 0;
+				currentTradingDate = DateTime.MinValue;
+				dailyLimitReached = false;
+				levelLastTradeTime = new Dictionary<double, DateTime>();
+
+				trailStopPrice = 0;
+				highestProfitReached = 0;
+				lowestProfitReached = 0;
 			}
 		}
 
@@ -125,27 +174,67 @@ namespace NinjaTrader.NinjaScript.Strategies
 //			if (ptzIndicator == null)
 //				return;
 
-			// Update price levels from chart drawing objects
-			if (Time[0].Date != lastLevelUpdate.Date || priceLevels.Count == 0)
+			try
 			{
-				UpdatePriceLevelsFromChart();
-				lastLevelUpdate = Time[0];
+				// Reset daily P&L tracking on new day
+				if (Time[0].Date != currentTradingDate.Date)
+				{
+					ResetDailyTracking();
+				}
+
+				// Update daily P&L from unrealized profit/loss
+				UpdateDailyPnL();
+
+				// Check if daily limits have been reached
+				if (CheckDailyLimits())
+				{
+					if (!dailyLimitReached)
+					{
+						Print(string.Format("{0}: Daily limit reached. No new trades today. Daily P&L: {1:C}", Time[0], dailyPnL));
+						dailyLimitReached = true;
+					}
+					return;
+				}
+
+				// Check time filter (EST)
+				if (EnableTimeFilter && !IsWithinTradingHours())
+				{
+					return;
+				}
+
+				// Update price levels from chart drawing objects
+				if (Time[0].Date != lastLevelUpdate.Date || priceLevels.Count == 0)
+				{
+					UpdatePriceLevelsFromChart();
+					lastLevelUpdate = Time[0];
+				}
+
+				// Get current and previous price
+				double currentPrice = Close[0];
+				double previousPrice = lastCheckPrice > 0 ? lastCheckPrice : Close[Math.Max(0, CurrentBar - 1)];
+
+				// Update cross tracking for all levels
+				UpdateLevelCrossTracking(currentPrice, previousPrice);
+
+				// Manage complex trailing stop for open positions
+				if (EnableComplexTrailingStop && Position.MarketPosition != MarketPosition.Flat)
+				{
+					ManageComplexTrailingStop();
+				}
+
+				// Check for price level interactions
+				CheckForBuySignals(currentPrice, previousPrice);
+				CheckForSellSignals(currentPrice, previousPrice);
+
+				// Update last check values
+				lastCheckPrice = currentPrice;
+				lastCheckTime = Time[0];
 			}
-
-			// Get current and previous price
-			double currentPrice = Close[0];
-			double previousPrice = lastCheckPrice > 0 ? lastCheckPrice : Close[Math.Max(0, CurrentBar - 1)];
-
-			// Update cross tracking for all levels
-			UpdateLevelCrossTracking(currentPrice, previousPrice);
-
-			// Check for price level interactions
-			CheckForBuySignals(currentPrice, previousPrice);
-			CheckForSellSignals(currentPrice, previousPrice);
-
-			// Update last check values
-			lastCheckPrice = currentPrice;
-			lastCheckTime = Time[0];
+			catch (Exception ex)
+			{
+				Print(string.Format("{0}: ERROR in OnBarUpdate: {1}", Time[0], ex.Message));
+				Print(string.Format("Stack Trace: {0}", ex.StackTrace));
+			}
 		}
 
 		private void UpdateLevelCrossTracking(double currentPrice, double previousPrice)
@@ -197,18 +286,42 @@ namespace NinjaTrader.NinjaScript.Strategies
 				return;
 
 			// Check for buy conditions based on level descriptions
-			if (ShouldBuyAtLevel(currentPrice, previousPrice))
+			double buyLevelPrice = 0;
+			if (ShouldBuyAtLevel(currentPrice, previousPrice, out buyLevelPrice))
 			{
-				EnterLong("Buy at Support/Pivot Bull");
+				try
+				{
+					EnterLong("Buy at Support/Pivot Bull");
 
-				if (EnableStopLoss)
-					SetStopLoss(CalculationMode.Ticks, StopLossTicks);
+					// Reset trailing stop values
+					trailStopPrice = 0;
+					highestProfitReached = 0;
 
-				if (EnableProfitTarget)
-					SetProfitTarget(CalculationMode.Ticks, ProfitTargetTicks);
+					// Mark this level as traded
+					if (EnableLevelCooldown && buyLevelPrice > 0)
+					{
+						levelLastTradeTime[buyLevelPrice] = Time[0];
+						Print(string.Format("{0}: Level {1:F2} marked - cooldown until {2}",
+							Time[0], buyLevelPrice, Time[0].AddMinutes(LevelCooldownMinutes)));
+					}
 
-				if (EnableTrailStop)
-					SetTrailStop(CalculationMode.Ticks, TrailStopTicks);
+					// Use standard stop/target if complex trailing is disabled
+					if (!EnableComplexTrailingStop)
+					{
+						if (EnableStopLoss)
+							SetStopLoss(CalculationMode.Ticks, StopLossTicks);
+
+						if (EnableProfitTarget)
+							SetProfitTarget(CalculationMode.Ticks, ProfitTargetTicks);
+
+						if (EnableTrailStop)
+							SetTrailStop(CalculationMode.Ticks, TrailStopTicks);
+					}
+				}
+				catch (Exception ex)
+				{
+					Print(string.Format("{0}: ERROR entering long position: {1}", Time[0], ex.Message));
+				}
 			}
 		}
 
@@ -219,18 +332,42 @@ namespace NinjaTrader.NinjaScript.Strategies
 				return;
 
 			// Check for sell conditions based on level descriptions
-			if (ShouldSellAtLevel(currentPrice, previousPrice))
+			double sellLevelPrice = 0;
+			if (ShouldSellAtLevel(currentPrice, previousPrice, out sellLevelPrice))
 			{
-				EnterShort("Sell at Resistance/Pivot Bear");
+				try
+				{
+					EnterShort("Sell at Resistance/Pivot Bear");
 
-				if (EnableStopLoss)
-					SetStopLoss(CalculationMode.Ticks, StopLossTicks);
+					// Reset trailing stop values
+					trailStopPrice = 0;
+					lowestProfitReached = 0;
 
-				if (EnableProfitTarget)
-					SetProfitTarget(CalculationMode.Ticks, ProfitTargetTicks);
+					// Mark this level as traded
+					if (EnableLevelCooldown && sellLevelPrice > 0)
+					{
+						levelLastTradeTime[sellLevelPrice] = Time[0];
+						Print(string.Format("{0}: Level {1:F2} marked - cooldown until {2}",
+							Time[0], sellLevelPrice, Time[0].AddMinutes(LevelCooldownMinutes)));
+					}
 
-				if (EnableTrailStop)
-					SetTrailStop(CalculationMode.Ticks, TrailStopTicks);
+					// Use standard stop/target if complex trailing is disabled
+					if (!EnableComplexTrailingStop)
+					{
+						if (EnableStopLoss)
+							SetStopLoss(CalculationMode.Ticks, StopLossTicks);
+
+						if (EnableProfitTarget)
+							SetProfitTarget(CalculationMode.Ticks, ProfitTargetTicks);
+
+						if (EnableTrailStop)
+							SetTrailStop(CalculationMode.Ticks, TrailStopTicks);
+					}
+				}
+				catch (Exception ex)
+				{
+					Print(string.Format("{0}: ERROR entering short position: {1}", Time[0], ex.Message));
+				}
 			}
 		}
 
@@ -764,8 +901,191 @@ namespace NinjaTrader.NinjaScript.Strategies
 			}
 		}
 
-		private bool ShouldBuyAtLevel(double currentPrice, double previousPrice)
+		private void ResetDailyTracking()
 		{
+			currentTradingDate = Time[0].Date;
+			dailyPnL = 0;
+			dailyLimitReached = false;
+			Print(string.Format("{0}: New trading day started. Daily limits reset.", Time[0]));
+		}
+
+		private void UpdateDailyPnL()
+		{
+			try
+			{
+				double unrealizedPnL = Position.GetUnrealizedProfitLoss(PerformanceUnit.Currency, Close[0]);
+				double realizedPnL = SystemPerformance.AllTrades.TradesPerformance.Currency.CumProfit;
+
+				// Calculate daily P&L
+				dailyPnL = realizedPnL + unrealizedPnL;
+			}
+			catch (Exception ex)
+			{
+				Print(string.Format("{0}: ERROR updating daily P&L: {1}", Time[0], ex.Message));
+			}
+		}
+
+		private bool CheckDailyLimits()
+		{
+			if (EnableDailyLossLimit && dailyPnL <= -DailyLossLimit)
+			{
+				return true;
+			}
+
+			if (EnableDailyTargetLimit && dailyPnL >= DailyTargetLimit)
+			{
+				return true;
+			}
+
+			return false;
+		}
+
+		private bool IsWithinTradingHours()
+		{
+			try
+			{
+				// Convert current time to EST
+				TimeZoneInfo estZone = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time");
+				DateTime estTime = TimeZoneInfo.ConvertTime(Time[0], estZone);
+
+				int currentHour = estTime.Hour;
+				int currentMinute = estTime.Minute;
+
+				// Check if before trading start
+				if (currentHour < TradingStartHour ||
+					(currentHour == TradingStartHour && currentMinute < TradingStartMinute))
+				{
+					return false;
+				}
+
+				// Check if after trading end
+				if (currentHour > TradingEndHour ||
+					(currentHour == TradingEndHour && currentMinute >= TradingEndMinute))
+				{
+					return false;
+				}
+
+				return true;
+			}
+			catch (Exception ex)
+			{
+				Print(string.Format("{0}: ERROR checking trading hours: {1}", Time[0], ex.Message));
+				return true;
+			}
+		}
+
+		private bool IsLevelOnCooldown(double levelPrice)
+		{
+			if (!EnableLevelCooldown)
+				return false;
+
+			if (levelLastTradeTime.ContainsKey(levelPrice))
+			{
+				DateTime lastTradeTime = levelLastTradeTime[levelPrice];
+				TimeSpan timeSinceLastTrade = Time[0] - lastTradeTime;
+
+				if (timeSinceLastTrade.TotalMinutes < LevelCooldownMinutes)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		private void ManageComplexTrailingStop()
+		{
+			try
+			{
+				if (Position.MarketPosition == MarketPosition.Flat)
+					return;
+
+				double currentPrice = Close[0];
+				double unrealizedProfitTicks = 0;
+				double newStopPrice = 0;
+				double trailDistance = TrailingStopInitialTicks;
+
+				if (Position.MarketPosition == MarketPosition.Long)
+				{
+					unrealizedProfitTicks = (currentPrice - Position.AveragePrice) / TickSize;
+
+					// Track highest profit reached
+					if (unrealizedProfitTicks > highestProfitReached)
+					{
+						highestProfitReached = unrealizedProfitTicks;
+					}
+
+					// Determine trail distance based on profit tiers
+					if (highestProfitReached >= TrailingStopStep3TriggerTicks)
+					{
+						trailDistance = TrailingStopStep3Ticks;
+					}
+					else if (highestProfitReached >= TrailingStopStep2TriggerTicks)
+					{
+						trailDistance = TrailingStopStep2Ticks;
+					}
+					else if (highestProfitReached >= TrailingStopStep1TriggerTicks)
+					{
+						trailDistance = TrailingStopStep1Ticks;
+					}
+
+					newStopPrice = currentPrice - (trailDistance * TickSize);
+
+					// Initialize or update stop price
+					if (trailStopPrice == 0 || newStopPrice > trailStopPrice)
+					{
+						trailStopPrice = newStopPrice;
+						SetStopLoss(CalculationMode.Price, trailStopPrice);
+						Print(string.Format("{0}: Long Trailing Stop updated to {1:F2} (Trail: {2} ticks, Profit: {3:F1} ticks)",
+							Time[0], trailStopPrice, trailDistance, unrealizedProfitTicks));
+					}
+				}
+				else if (Position.MarketPosition == MarketPosition.Short)
+				{
+					unrealizedProfitTicks = (Position.AveragePrice - currentPrice) / TickSize;
+
+					// Track lowest profit reached (highest for shorts)
+					if (unrealizedProfitTicks > lowestProfitReached)
+					{
+						lowestProfitReached = unrealizedProfitTicks;
+					}
+
+					// Determine trail distance based on profit tiers
+					if (lowestProfitReached >= TrailingStopStep3TriggerTicks)
+					{
+						trailDistance = TrailingStopStep3Ticks;
+					}
+					else if (lowestProfitReached >= TrailingStopStep2TriggerTicks)
+					{
+						trailDistance = TrailingStopStep2Ticks;
+					}
+					else if (lowestProfitReached >= TrailingStopStep1TriggerTicks)
+					{
+						trailDistance = TrailingStopStep1Ticks;
+					}
+
+					newStopPrice = currentPrice + (trailDistance * TickSize);
+
+					// Initialize or update stop price
+					if (trailStopPrice == 0 || newStopPrice < trailStopPrice)
+					{
+						trailStopPrice = newStopPrice;
+						SetStopLoss(CalculationMode.Price, trailStopPrice);
+						Print(string.Format("{0}: Short Trailing Stop updated to {1:F2} (Trail: {2} ticks, Profit: {3:F1} ticks)",
+							Time[0], trailStopPrice, trailDistance, unrealizedProfitTicks));
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				Print(string.Format("{0}: ERROR managing trailing stop: {1}", Time[0], ex.Message));
+			}
+		}
+
+		private bool ShouldBuyAtLevel(double currentPrice, double previousPrice, out double levelPrice)
+		{
+			levelPrice = 0;
+
 			lock (priceLevels)
 			{
 				if (priceLevels.Count == 0)
@@ -775,12 +1095,18 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 				foreach (var level in priceLevels)
 				{
-					double levelPrice = level.Key;
+					double currentLevelPrice = level.Key;
 					string description = level.Value.ToLower();
+
+					// Check if level is on cooldown
+					if (IsLevelOnCooldown(currentLevelPrice))
+					{
+						continue;
+					}
 
 					// DIAGNOSTIC: Print what we're checking
 					Print(string.Format("{0}: Checking BUY level {1:F2} - Description: '{2}' (UseGLLevels={3}, KeywordGL='{4}')",
-						Time[0], levelPrice, description, UseGLLevels, KeywordGL.ToLower()));
+						Time[0], currentLevelPrice, description, UseGLLevels, KeywordGL.ToLower()));
 
 					// Apply LBL filter if enabled
 					if (UseLBLFilter)
@@ -821,14 +1147,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 					}
 
 					// GL levels: if GL is BELOW current price, treat as support
-					if (UseGLLevels && description.Contains(KeywordGL.ToLower()) && levelPrice < currentPrice)
+					if (UseGLLevels && description.Contains(KeywordGL.ToLower()) && currentLevelPrice < currentPrice)
 					{
 						isBuyLevel = true;
-						Print(string.Format("  -> GL level at {1:F2} is BELOW price {2:F2} - treating as SUPPORT", Time[0], levelPrice, currentPrice));
+						Print(string.Format("  -> GL level at {1:F2} is BELOW price {2:F2} - treating as SUPPORT", Time[0], currentLevelPrice, currentPrice));
 					}
-					else if (UseGLLevels && description.Contains(KeywordGL.ToLower()) && levelPrice >= currentPrice)
+					else if (UseGLLevels && description.Contains(KeywordGL.ToLower()) && currentLevelPrice >= currentPrice)
 					{
-						Print(string.Format("  -> GL level at {1:F2} is NOT below price {2:F2} - NOT a buy level", Time[0], levelPrice, currentPrice));
+						Print(string.Format("  -> GL level at {1:F2} is NOT below price {2:F2} - NOT a buy level", Time[0], currentLevelPrice, currentPrice));
 					}
 					else if (UseGLLevels && !description.Contains(KeywordGL.ToLower()))
 					{
@@ -838,15 +1164,16 @@ namespace NinjaTrader.NinjaScript.Strategies
 					if (isBuyLevel)
 					{
 						// Check if we have cross tracking info for this level
-						if (levelCrossTracker.ContainsKey(levelPrice))
+						if (levelCrossTracker.ContainsKey(currentLevelPrice))
 						{
-							var crossInfo = levelCrossTracker[levelPrice];
+							var crossInfo = levelCrossTracker[currentLevelPrice];
 
 							// For BUY at support: Price crossed below the level, now retracing back above
-							if (crossInfo.CrossedBelow && previousPrice < levelPrice && currentPrice >= levelPrice)
+							if (crossInfo.CrossedBelow && previousPrice < currentLevelPrice && currentPrice >= currentLevelPrice)
 							{
-								Print(string.Format("{0}: BUY Signal - Price retraced back above {1} at {2:F2} after crossing below", Time[0], description, levelPrice));
-								crossInfo.CrossedBelow = false; // Reset to avoid duplicate entries
+								Print(string.Format("{0}: BUY Signal - Price retraced back above {1} at {2:F2} after crossing below", Time[0], description, currentLevelPrice));
+								crossInfo.CrossedBelow = false;
+								levelPrice = currentLevelPrice;
 								return true;
 							}
 						}
@@ -855,9 +1182,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 						if (TradeOnCrossover)
 						{
 							// For support: Enter on initial cross below then back above
-							if (previousPrice < levelPrice - proximity && currentPrice >= levelPrice)
+							if (previousPrice < currentLevelPrice - proximity && currentPrice >= currentLevelPrice)
 							{
-								Print(string.Format("{0}: BUY Signal - Price crossed above {1} at {2:F2}", Time[0], description, levelPrice));
+								Print(string.Format("{0}: BUY Signal - Price crossed above {1} at {2:F2}", Time[0], description, currentLevelPrice));
+								levelPrice = currentLevelPrice;
 								return true;
 							}
 						}
@@ -865,9 +1193,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 						if (TradeOnTouch)
 						{
 							// Touch from below
-							if (currentPrice >= levelPrice - proximity && currentPrice <= levelPrice + proximity)
+							if (currentPrice >= currentLevelPrice - proximity && currentPrice <= currentLevelPrice + proximity)
 							{
-								Print(string.Format("{0}: BUY Signal - Price touching {1} at {2:F2}", Time[0], description, levelPrice));
+								Print(string.Format("{0}: BUY Signal - Price touching {1} at {2:F2}", Time[0], description, currentLevelPrice));
+								levelPrice = currentLevelPrice;
 								return true;
 							}
 						}
@@ -877,7 +1206,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 						// Diagnostic output for levels that don't match
 						if (description.Contains(KeywordGL.ToLower()))
 						{
-							Print(string.Format("{0}: Level {1:F2} '{2}' - Not a BUY level (GL is above price, checking: UseGLLevels={3})", Time[0], levelPrice, description, UseGLLevels));
+							Print(string.Format("{0}: Level {1:F2} '{2}' - Not a BUY level (GL is above price, checking: UseGLLevels={3})", Time[0], currentLevelPrice, description, UseGLLevels));
 						}
 					}
 				}
@@ -886,8 +1215,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 			}
 		}
 
-		private bool ShouldSellAtLevel(double currentPrice, double previousPrice)
+		private bool ShouldSellAtLevel(double currentPrice, double previousPrice, out double levelPrice)
 		{
+			levelPrice = 0;
+
 			lock (priceLevels)
 			{
 				if (priceLevels.Count == 0)
@@ -897,12 +1228,18 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 				foreach (var level in priceLevels)
 				{
-					double levelPrice = level.Key;
+					double currentLevelPrice = level.Key;
 					string description = level.Value.ToLower();
+
+					// Check if level is on cooldown
+					if (IsLevelOnCooldown(currentLevelPrice))
+					{
+						continue;
+					}
 
 					// DIAGNOSTIC: Print what we're checking
 					Print(string.Format("{0}: Checking SELL level {1:F2} - Description: '{2}' (UseGLLevels={3}, KeywordGL='{4}')",
-						Time[0], levelPrice, description, UseGLLevels, KeywordGL.ToLower()));
+						Time[0], currentLevelPrice, description, UseGLLevels, KeywordGL.ToLower()));
 
 					// Apply LBL filter if enabled
 					if (UseLBLFilter)
@@ -943,14 +1280,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 					}
 
 					// GL levels: if GL is ABOVE current price, treat as resistance
-					if (UseGLLevels && description.Contains(KeywordGL.ToLower()) && levelPrice > currentPrice)
+					if (UseGLLevels && description.Contains(KeywordGL.ToLower()) && currentLevelPrice > currentPrice)
 					{
 						isSellLevel = true;
-						Print(string.Format("  -> GL level at {1:F2} is ABOVE price {2:F2} - treating as RESISTANCE", Time[0], levelPrice, currentPrice));
+						Print(string.Format("  -> GL level at {1:F2} is ABOVE price {2:F2} - treating as RESISTANCE", Time[0], currentLevelPrice, currentPrice));
 					}
-					else if (UseGLLevels && description.Contains(KeywordGL.ToLower()) && levelPrice <= currentPrice)
+					else if (UseGLLevels && description.Contains(KeywordGL.ToLower()) && currentLevelPrice <= currentPrice)
 					{
-						Print(string.Format("  -> GL level at {1:F2} is NOT above price {2:F2} - NOT a sell level", Time[0], levelPrice, currentPrice));
+						Print(string.Format("  -> GL level at {1:F2} is NOT above price {2:F2} - NOT a sell level", Time[0], currentLevelPrice, currentPrice));
 					}
 					else if (UseGLLevels && !description.Contains(KeywordGL.ToLower()))
 					{
@@ -960,15 +1297,16 @@ namespace NinjaTrader.NinjaScript.Strategies
 					if (isSellLevel)
 					{
 						// Check if we have cross tracking info for this level
-						if (levelCrossTracker.ContainsKey(levelPrice))
+						if (levelCrossTracker.ContainsKey(currentLevelPrice))
 						{
-							var crossInfo = levelCrossTracker[levelPrice];
+							var crossInfo = levelCrossTracker[currentLevelPrice];
 
 							// For SELL at resistance: Price crossed above the level, now retracing back below
-							if (crossInfo.CrossedAbove && previousPrice > levelPrice && currentPrice <= levelPrice)
+							if (crossInfo.CrossedAbove && previousPrice > currentLevelPrice && currentPrice <= currentLevelPrice)
 							{
-								Print(string.Format("{0}: SELL Signal - Price retraced back below {1} at {2:F2} after crossing above", Time[0], description, levelPrice));
-								crossInfo.CrossedAbove = false; // Reset to avoid duplicate entries
+								Print(string.Format("{0}: SELL Signal - Price retraced back below {1} at {2:F2} after crossing above", Time[0], description, currentLevelPrice));
+								crossInfo.CrossedAbove = false;
+								levelPrice = currentLevelPrice;
 								return true;
 							}
 						}
@@ -977,9 +1315,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 						if (TradeOnCrossover)
 						{
 							// For resistance: Enter on initial cross above then back below
-							if (previousPrice > levelPrice + proximity && currentPrice <= levelPrice)
+							if (previousPrice > currentLevelPrice + proximity && currentPrice <= currentLevelPrice)
 							{
-								Print(string.Format("{0}: SELL Signal - Price crossed below {1} at {2:F2}", Time[0], description, levelPrice));
+								Print(string.Format("{0}: SELL Signal - Price crossed below {1} at {2:F2}", Time[0], description, currentLevelPrice));
+								levelPrice = currentLevelPrice;
 								return true;
 							}
 						}
@@ -987,9 +1326,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 						if (TradeOnTouch)
 						{
 							// Touch from above
-							if (currentPrice >= levelPrice - proximity && currentPrice <= levelPrice + proximity)
+							if (currentPrice >= currentLevelPrice - proximity && currentPrice <= currentLevelPrice + proximity)
 							{
-								Print(string.Format("{0}: SELL Signal - Price touching {1} at {2:F2}", Time[0], description, levelPrice));
+								Print(string.Format("{0}: SELL Signal - Price touching {1} at {2:F2}", Time[0], description, currentLevelPrice));
+								levelPrice = currentLevelPrice;
 								return true;
 							}
 						}
@@ -999,7 +1339,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 						// Diagnostic output for levels that don't match
 						if (description.Contains(KeywordGL.ToLower()))
 						{
-							Print(string.Format("{0}: Level {1:F2} '{2}' - Not a SELL level (GL is below price, checking: UseGLLevels={3})", Time[0], levelPrice, description, UseGLLevels));
+							Print(string.Format("{0}: Level {1:F2} '{2}' - Not a SELL level (GL is below price, checking: UseGLLevels={3})", Time[0], currentLevelPrice, description, UseGLLevels));
 						}
 					}
 				}
@@ -1137,6 +1477,115 @@ namespace NinjaTrader.NinjaScript.Strategies
 		[NinjaScriptProperty]
 		[Display(Name="GL Keyword", Description="Keyword to identify GL (Golden Level) levels", Order=7, GroupName="4) Keywords")]
 		public string KeywordGL
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name="Enable Time Filter", Description="Only trade during specific hours (EST)", Order=1, GroupName="5) Time Filter")]
+		public bool EnableTimeFilter
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(0, 23)]
+		[Display(Name="Trading Start Hour", Description="Trading start hour (0-23, EST)", Order=2, GroupName="5) Time Filter")]
+		public int TradingStartHour
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(0, 59)]
+		[Display(Name="Trading Start Minute", Description="Trading start minute (0-59)", Order=3, GroupName="5) Time Filter")]
+		public int TradingStartMinute
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(0, 23)]
+		[Display(Name="Trading End Hour", Description="Trading end hour (0-23, EST)", Order=4, GroupName="5) Time Filter")]
+		public int TradingEndHour
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(0, 59)]
+		[Display(Name="Trading End Minute", Description="Trading end minute (0-59)", Order=5, GroupName="5) Time Filter")]
+		public int TradingEndMinute
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name="Enable Daily Loss Limit", Description="Stop trading after reaching daily loss limit", Order=1, GroupName="6) Daily Limits")]
+		public bool EnableDailyLossLimit
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, double.MaxValue)]
+		[Display(Name="Daily Loss Limit ($)", Description="Maximum daily loss in dollars", Order=2, GroupName="6) Daily Limits")]
+		public double DailyLossLimit
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name="Enable Daily Target Limit", Description="Stop trading after reaching daily profit target", Order=3, GroupName="6) Daily Limits")]
+		public bool EnableDailyTargetLimit
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, double.MaxValue)]
+		[Display(Name="Daily Target Limit ($)", Description="Maximum daily profit target in dollars", Order=4, GroupName="6) Daily Limits")]
+		public double DailyTargetLimit
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name="Enable Level Cooldown", Description="Enforce minimum time between trades at same level", Order=1, GroupName="7) Level Cooldown")]
+		public bool EnableLevelCooldown
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, 1440)]
+		[Display(Name="Cooldown Minutes", Description="Minimum minutes between trades at same level", Order=2, GroupName="7) Level Cooldown")]
+		public int LevelCooldownMinutes
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name="Enable Complex Trailing Stop", Description="Use multi-tier trailing stop system", Order=1, GroupName="8) Complex Trailing Stop")]
+		public bool EnableComplexTrailingStop
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, int.MaxValue)]
+		[Display(Name="Initial Trail Distance (Ticks)", Description="Initial trailing stop distance", Order=2, GroupName="8) Complex Trailing Stop")]
+		public int TrailingStopInitialTicks
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, int.MaxValue)]
+		[Display(Name="Step 1 Trail Distance (Ticks)", Description="Trailing distance after reaching Step 1 trigger", Order=3, GroupName="8) Complex Trailing Stop")]
+		public int TrailingStopStep1Ticks
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, int.MaxValue)]
+		[Display(Name="Step 1 Trigger (Ticks)", Description="Profit ticks to activate Step 1 trail", Order=4, GroupName="8) Complex Trailing Stop")]
+		public int TrailingStopStep1TriggerTicks
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, int.MaxValue)]
+		[Display(Name="Step 2 Trail Distance (Ticks)", Description="Trailing distance after reaching Step 2 trigger", Order=5, GroupName="8) Complex Trailing Stop")]
+		public int TrailingStopStep2Ticks
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, int.MaxValue)]
+		[Display(Name="Step 2 Trigger (Ticks)", Description="Profit ticks to activate Step 2 trail", Order=6, GroupName="8) Complex Trailing Stop")]
+		public int TrailingStopStep2TriggerTicks
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, int.MaxValue)]
+		[Display(Name="Step 3 Trail Distance (Ticks)", Description="Trailing distance after reaching Step 3 trigger", Order=7, GroupName="8) Complex Trailing Stop")]
+		public int TrailingStopStep3Ticks
+		{ get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, int.MaxValue)]
+		[Display(Name="Step 3 Trigger (Ticks)", Description="Profit ticks to activate Step 3 trail", Order=8, GroupName="8) Complex Trailing Stop")]
+		public int TrailingStopStep3TriggerTicks
 		{ get; set; }
 
 		#endregion
